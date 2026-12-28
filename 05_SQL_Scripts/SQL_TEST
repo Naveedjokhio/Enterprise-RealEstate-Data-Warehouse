@@ -1,0 +1,288 @@
+
+-- 1. Validate row counts of important Gold tables
+SELECT 'DimCustomer' AS TableName, COUNT(*) AS TotalRecords FROM dbo.DimCustomer
+UNION ALL SELECT 'DimAgent', COUNT(*) FROM dbo.DimAgent
+UNION ALL SELECT 'DimProperty', COUNT(*) FROM dbo.DimProperty
+UNION ALL SELECT 'FactSales', COUNT(*) FROM dbo.FactSales
+UNION ALL SELECT 'FactListings', COUNT(*) FROM dbo.FactListings
+UNION ALL SELECT 'FactMortgage', COUNT(*) FROM dbo.FactMortgage
+UNION ALL SELECT 'FactMarketingActivity', COUNT(*) FROM dbo.FactMarketingActivity
+UNION ALL SELECT 'FactCustomerJourney', COUNT(*) FROM dbo.FactCustomerJourney
+UNION ALL SELECT 'BridgeTransactionCustomer', COUNT(*) FROM dbo.BridgeTransactionCustomer;
+
+
+-- 2. Validate duplicate surrogate keys in dimensions
+SELECT 'DimCustomer' AS TableName, CustomerKey AS SurrogateKey, COUNT(*) AS Total
+FROM dbo.DimCustomer GROUP BY CustomerKey HAVING COUNT(*) > 1
+UNION ALL
+SELECT 'DimAgent', AgentKey, COUNT(*) FROM dbo.DimAgent GROUP BY AgentKey HAVING COUNT(*) > 1
+UNION ALL
+SELECT 'DimProperty', PropertyKey, COUNT(*) FROM dbo.DimProperty GROUP BY PropertyKey HAVING COUNT(*) > 1;
+
+
+-- 3. Validate fact and dimension relationships (zero means no orphans)
+SELECT 'FactSales - PropertyKey' AS CheckName, COUNT_BIG(*) AS OrphanRecords
+FROM dbo.FactSales F LEFT JOIN dbo.DimProperty D ON F.PropertyKey = D.PropertyKey
+WHERE D.PropertyKey IS NULL
+UNION ALL
+SELECT 'FactSales - AgentKey', COUNT_BIG(*)
+FROM dbo.FactSales F LEFT JOIN dbo.DimAgent D ON F.AgentKey = D.AgentKey
+WHERE D.AgentKey IS NULL
+UNION ALL
+SELECT 'FactSales - DateKey', COUNT_BIG(*)
+FROM dbo.FactSales F LEFT JOIN dbo.DimDate D ON F.DateKey = D.DateKey
+WHERE D.DateKey IS NULL
+UNION ALL
+SELECT 'FactListings - PropertyKey', COUNT_BIG(*)
+FROM dbo.FactListings F LEFT JOIN dbo.DimProperty D ON F.PropertyKey = D.PropertyKey
+WHERE D.PropertyKey IS NULL
+UNION ALL
+SELECT 'FactListings - AgentKey', COUNT_BIG(*)
+FROM dbo.FactListings F LEFT JOIN dbo.DimAgent D ON F.AgentKey = D.AgentKey
+WHERE D.AgentKey IS NULL
+UNION ALL
+SELECT 'FactListings - DateKey', COUNT_BIG(*)
+FROM dbo.FactListings F LEFT JOIN dbo.DimDate D ON F.DateKey = D.DateKey
+WHERE D.DateKey IS NULL
+UNION ALL
+SELECT 'FactMortgage - CustomerKey', COUNT_BIG(*)
+FROM dbo.FactMortgage F LEFT JOIN dbo.DimCustomer D ON F.CustomerKey = D.CustomerKey
+WHERE D.CustomerKey IS NULL
+UNION ALL
+SELECT 'FactMortgage - MortgageOfficerKey', COUNT_BIG(*)
+FROM dbo.FactMortgage F LEFT JOIN dbo.DimMortgageOfficer D ON F.MortgageOfficerKey = D.MortgageOfficerKey
+WHERE D.MortgageOfficerKey IS NULL
+UNION ALL
+SELECT 'FactMarketingActivity - CustomerKey', COUNT_BIG(*)
+FROM dbo.FactMarketingActivity F LEFT JOIN dbo.DimCustomer D ON F.CustomerKey = D.CustomerKey
+WHERE D.CustomerKey IS NULL
+UNION ALL
+SELECT 'FactMarketingActivity - CampaignKey', COUNT_BIG(*)
+FROM dbo.FactMarketingActivity F LEFT JOIN dbo.DimMarketingCampaign D ON F.CampaignKey = D.CampaignKey
+WHERE D.CampaignKey IS NULL
+UNION ALL
+SELECT 'FactMarketingActivity - LeadSourceKey', COUNT_BIG(*)
+FROM dbo.FactMarketingActivity F LEFT JOIN dbo.DimLeadSource D ON F.LeadSourceKey = D.LeadSourceKey
+WHERE D.LeadSourceKey IS NULL
+UNION ALL
+SELECT 'FactCustomerJourney - CustomerKey', COUNT_BIG(*)
+FROM dbo.FactCustomerJourney F LEFT JOIN dbo.DimCustomer D ON F.CustomerKey = D.CustomerKey
+WHERE D.CustomerKey IS NULL
+UNION ALL
+SELECT 'BridgeTransactionCustomer - CustomerKey', COUNT_BIG(*)
+FROM dbo.BridgeTransactionCustomer B LEFT JOIN dbo.DimCustomer D ON B.CustomerKey = D.CustomerKey
+WHERE D.CustomerKey IS NULL;
+
+
+-- 4. Verify SCD Type 2 current and historical agent versions
+SELECT AgentID, FirstName, LastName, OfficeKey,
+       EffectiveStartDate, EffectiveEndDate, IsCurrent
+FROM dbo.DimAgent
+ORDER BY AgentID, EffectiveStartDate;
+
+
+-- 5. Find agents with multiple SCD Type 2 versions
+SELECT AgentID, COUNT(*) AS TotalVersions,
+       SUM(CASE WHEN IsCurrent = 1 THEN 1 ELSE 0 END) AS CurrentVersions
+FROM dbo.DimAgent
+GROUP BY AgentID
+HAVING COUNT(*) > 1
+ORDER BY TotalVersions DESC;
+
+
+-- 6. Verify SCD Type 1 customer record after overwrite
+SELECT CustomerKey, CustomerID, FirstName, LastName, Email, Phone
+FROM dbo.DimCustomer
+WHERE CustomerID = 'CUST00001';
+
+
+-- 7. Analyze yearly sales by state
+SELECT G.State, D.Year,
+       COUNT(*) AS TotalTransactions,
+       SUM(CAST(F.SalePrice AS BIGINT)) AS TotalSales
+FROM dbo.FactSales F
+INNER JOIN dbo.DimProperty P ON F.PropertyKey = P.PropertyKey
+INNER JOIN dbo.DimGeography G ON P.GeographyKey = G.GeographyKey
+INNER JOIN dbo.DimDate D ON F.DateKey = D.DateKey
+GROUP BY G.State, D.Year
+ORDER BY D.Year, TotalSales DESC;
+
+
+-- 8. Find top five agents by total sales
+SELECT TOP 5 A.AgentID, A.FirstName, A.LastName,
+       COUNT(*) AS TotalTransactions,
+       SUM(CAST(F.SalePrice AS BIGINT)) AS TotalSales
+FROM dbo.FactSales F
+INNER JOIN dbo.DimAgent A ON F.AgentKey = A.AgentKey
+GROUP BY A.AgentID, A.FirstName, A.LastName
+ORDER BY TotalSales DESC;
+
+
+-- 9. Calculate monthly sales growth using LAG
+WITH MonthlySales AS
+(
+    SELECT D.Year, D.Month, SUM(F.SalePrice) AS TotalSales
+    FROM dbo.FactSales F
+    INNER JOIN dbo.DimDate D ON F.DateKey = D.DateKey
+    GROUP BY D.Year, D.Month
+)
+SELECT Year, Month, TotalSales,
+       LAG(TotalSales) OVER (ORDER BY Year, Month) AS PreviousMonthSales,
+       TotalSales - LAG(TotalSales) OVER (ORDER BY Year, Month) AS SalesGrowth
+FROM MonthlySales
+ORDER BY Year, Month;
+
+
+-- 10. Calculate cumulative running sales totals
+WITH MonthlySales AS
+(
+    SELECT D.Year, D.Month, SUM(F.SalePrice) AS MonthlySales
+    FROM dbo.FactSales F
+    INNER JOIN dbo.DimDate D ON F.DateKey = D.DateKey
+    GROUP BY D.Year, D.Month
+)
+SELECT Year, Month, MonthlySales,
+       SUM(MonthlySales) OVER (
+           ORDER BY Year, Month
+           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+       ) AS RunningSales
+FROM MonthlySales
+ORDER BY Year, Month;
+
+
+-- 11. Analyze mortgage applications by month and status
+SELECT D.Year, D.Month, M.ApplicationStatus,
+       COUNT(*) AS TotalApplications,
+       SUM(M.LoanAmount) AS TotalLoanAmount
+FROM dbo.FactMortgage M
+INNER JOIN dbo.DimDate D ON M.ApplicationDateKey = D.DateKey
+GROUP BY D.Year, D.Month, M.ApplicationStatus
+ORDER BY D.Year, D.Month, M.ApplicationStatus;
+
+
+-- 12. Analyze company and office sales performance
+SELECT C.CompanyName, O.OfficeName,
+       COUNT(*) AS TotalTransactions,
+       SUM(F.SalePrice) AS TotalSales
+FROM dbo.FactSales F
+INNER JOIN dbo.DimAgent A ON F.AgentKey = A.AgentKey
+INNER JOIN dbo.DimOffice O ON A.OfficeKey = O.OfficeKey
+INNER JOIN dbo.DimCompany C ON O.CompanyKey = C.CompanyKey
+GROUP BY C.CompanyName, O.OfficeName
+ORDER BY TotalSales DESC;
+
+
+-- 13. Analyze marketing campaign and lead source performance
+SELECT C.CampaignName, L.LeadSourceName,
+       COUNT(*) AS TotalActivities,
+       COUNT(DISTINCT M.CustomerKey) AS UniqueCustomers,
+       SUM(M.ActivityCost) AS TotalActivityCost
+FROM dbo.FactMarketingActivity M
+INNER JOIN dbo.DimMarketingCampaign C ON M.CampaignKey = C.CampaignKey
+INNER JOIN dbo.DimLeadSource L ON M.LeadSourceKey = L.LeadSourceKey
+GROUP BY C.CampaignName, L.LeadSourceName
+ORDER BY TotalActivities DESC;
+
+
+-- 14. Analyze customer journey stages and channels
+SELECT JourneyStage, EventType, EventChannel,
+       COUNT(*) AS TotalEvents,
+       COUNT(DISTINCT CustomerKey) AS UniqueCustomers
+FROM dbo.FactCustomerJourney
+GROUP BY JourneyStage, EventType, EventChannel
+ORDER BY TotalEvents DESC;
+
+
+-- 15. Find customers appearing in multiple transaction roles
+SELECT B.CustomerKey, C.FirstName, C.LastName,
+       COUNT(DISTINCT B.TransactionID) AS TotalTransactions,
+       COUNT(DISTINCT B.CustomerRole) AS DifferentRoles
+FROM dbo.BridgeTransactionCustomer B
+INNER JOIN dbo.DimCustomer C ON B.CustomerKey = C.CustomerKey
+GROUP BY B.CustomerKey, C.FirstName, C.LastName
+HAVING COUNT(DISTINCT B.CustomerRole) > 1
+ORDER BY TotalTransactions DESC;
+
+
+-- 16. Identify duplicate customers using normalized email
+SELECT LOWER(LTRIM(RTRIM(Email))) AS NormalizedEmail,
+       COUNT(*) AS DuplicateRecords
+FROM dbo.DimCustomer
+WHERE Email IS NOT NULL
+GROUP BY LOWER(LTRIM(RTRIM(Email)))
+HAVING COUNT(*) > 1
+ORDER BY DuplicateRecords DESC;
+
+
+-- 17. Calculate mortgage customers as a percentage of all customers
+SELECT COUNT(DISTINCT M.CustomerKey) AS MortgageCustomers,
+       (SELECT COUNT(*) FROM dbo.DimCustomer) AS TotalCustomers,
+       CAST(100.0 * COUNT(DISTINCT M.CustomerKey) /
+       NULLIF((SELECT COUNT(*) FROM dbo.DimCustomer), 0) AS DECIMAL(10,2))
+       AS MortgageCustomerPercentage
+FROM dbo.FactMortgage M;
+
+
+-- 18. Rank companies by total sales using RANK
+WITH CompanySales AS
+(
+    SELECT C.CompanyKey, C.CompanyName, SUM(F.SalePrice) AS TotalSales
+    FROM dbo.FactSales F
+    INNER JOIN dbo.DimAgent A ON F.AgentKey = A.AgentKey
+    INNER JOIN dbo.DimOffice O ON A.OfficeKey = O.OfficeKey
+    INNER JOIN dbo.DimCompany C ON O.CompanyKey = C.CompanyKey
+    GROUP BY C.CompanyKey, C.CompanyName
+)
+SELECT CompanyName, TotalSales,
+       RANK() OVER (ORDER BY TotalSales DESC) AS SalesRank
+FROM CompanySales
+ORDER BY SalesRank;
+
+
+-- 19. Review ETL execution status and record statistics
+SELECT PipelineName, RunStatus,
+       COUNT(*) AS TotalRuns,
+       SUM(RecordsProcessed) AS TotalRecordsProcessed,
+       SUM(RecordsFailed) AS TotalRecordsFailed,
+       AVG(ExecutionDurationSeconds) AS AvgDurationSeconds
+FROM dbo.ETLExecutionLog
+GROUP BY PipelineName, RunStatus
+ORDER BY PipelineName, RunStatus;
+
+
+-- 20. Review latest ETL execution history
+SELECT TOP 20 PipelineName, RunStartTime, RunEndTime,
+       RunStatus, RecordsProcessed, RecordsFailed,
+       ExecutionDurationSeconds
+FROM dbo.ETLExecutionLog
+ORDER BY RunStartTime DESC;
+
+
+-- 21. Reconcile sales transaction count and financial metrics
+SELECT COUNT(*) AS TotalTransactions,
+       SUM(SalePrice) AS TotalSalesAmount,
+       AVG(CAST(SalePrice AS DECIMAL(18,2))) AS AverageSalePrice,
+       MIN(SalePrice) AS MinimumSalePrice,
+       MAX(SalePrice) AS MaximumSalePrice
+FROM dbo.FactSales;
+
+
+
+
+-- Check actual customer journey stages
+SELECT
+    JourneyStage,
+    EventType,
+    COUNT_BIG(*) AS TotalRecords
+FROM dbo.FactCustomerJourney
+GROUP BY JourneyStage, EventType
+ORDER BY TotalRecords DESC;
+
+-- Check actual transaction statuses
+SELECT
+    TransactionStatus,
+    COUNT_BIG(*) AS TotalTransactions
+FROM dbo.FactSales
+GROUP BY TransactionStatus;
+
+
