@@ -1,0 +1,442 @@
+
+/* Q1. YoY sales volume growth by state */
+
+WITH YearlySales AS (
+    SELECT
+        g.State,
+        d.Year,
+        COUNT_BIG(DISTINCT fs.TransactionID) AS TotalSales,
+        SUM(CAST(fs.SalePrice AS DECIMAL(38,2))) AS TotalRevenue
+    FROM dbo.FactSales fs
+    JOIN dbo.DimProperty p ON fs.PropertyKey = p.PropertyKey
+    JOIN dbo.DimGeography g ON p.GeographyKey = g.GeographyKey
+    JOIN dbo.DimDate d ON fs.DateKey = d.DateKey
+    GROUP BY g.State, d.Year
+),
+SalesGrowth AS (
+    SELECT *,
+        LAG(TotalSales) OVER (
+            PARTITION BY State ORDER BY Year
+        ) AS PreviousYearSales
+    FROM YearlySales
+)
+SELECT *,
+    CAST(
+        (TotalSales - PreviousYearSales) * 100.0 /
+        NULLIF(PreviousYearSales, 0)
+        AS DECIMAL(18,2)
+    ) AS YoYGrowthPercentage
+FROM SalesGrowth
+ORDER BY State, Year;
+
+
+/* Q2. Top five agents in each company by sales revenue */
+
+WITH AgentSales AS (
+    SELECT
+        c.CompanyKey,
+        c.CompanyName,
+        a.AgentKey,
+        a.AgentID,
+        CONCAT(a.FirstName, ' ', a.LastName) AS AgentName,
+        SUM(CAST(fs.SalePrice AS DECIMAL(38,2))) AS TotalRevenue
+    FROM dbo.FactSales fs
+    JOIN dbo.DimAgent a ON fs.AgentKey = a.AgentKey
+    JOIN dbo.DimOffice o ON a.OfficeKey = o.OfficeKey
+    JOIN dbo.DimCompany c ON o.CompanyKey = c.CompanyKey
+    GROUP BY
+        c.CompanyKey, c.CompanyName,
+        a.AgentKey, a.AgentID, a.FirstName, a.LastName
+),
+RankedAgents AS (
+    SELECT *,
+        ROW_NUMBER() OVER (
+            PARTITION BY CompanyKey
+            ORDER BY TotalRevenue DESC
+        ) AS AgentRank
+    FROM AgentSales
+)
+SELECT *
+FROM RankedAgents
+WHERE AgentRank <= 5
+ORDER BY CompanyName, AgentRank;
+
+/* Calculate lead conversion percentage */
+WITH LeadCustomers AS (
+    SELECT DISTINCT CustomerKey
+    FROM dbo.FactMarketingActivity
+    WHERE CustomerKey IS NOT NULL
+),
+ConvertedCustomers AS (
+    SELECT DISTINCT btc.CustomerKey
+    FROM dbo.BridgeTransactionCustomer btc
+    INNER JOIN dbo.FactSales fs
+        ON btc.TransactionID = fs.TransactionID
+    WHERE btc.CustomerRole IN ('Primary Buyer', 'Co-buyer')
+        AND fs.TransactionStatus = 'Completed'
+)
+SELECT
+    COUNT(DISTINCT l.CustomerKey) AS TotalLeads,
+    COUNT(DISTINCT c.CustomerKey) AS ConvertedLeads,
+    CAST(
+        COUNT(DISTINCT c.CustomerKey) * 100.0 /
+        NULLIF(COUNT(DISTINCT l.CustomerKey), 0)
+        AS DECIMAL(10,2)
+    ) AS ConversionPercentage
+FROM LeadCustomers l
+LEFT JOIN ConvertedCustomers c
+    ON l.CustomerKey = c.CustomerKey;
+
+
+/* Calculate average days from first lead to completed sale */
+WITH LeadDates AS (
+    SELECT
+        CustomerKey,
+        MIN(CreatedDate) AS LeadDate
+    FROM dbo.FactMarketingActivity
+    WHERE CustomerKey IS NOT NULL
+    GROUP BY CustomerKey
+),
+ClosingDates AS (
+    SELECT
+        btc.CustomerKey,
+        MIN(d.FullDate) AS ClosingDate
+    FROM dbo.BridgeTransactionCustomer btc
+    INNER JOIN dbo.FactSales fs
+        ON btc.TransactionID = fs.TransactionID
+    INNER JOIN dbo.DimDate d
+        ON fs.DateKey = d.DateKey
+    WHERE btc.CustomerRole IN ('Primary Buyer', 'Co-buyer')
+        AND fs.TransactionStatus = 'Completed'
+    GROUP BY btc.CustomerKey
+)
+SELECT
+    AVG(CAST(DATEDIFF(DAY, l.LeadDate, c.ClosingDate) AS FLOAT))
+        AS AverageDaysToClose
+FROM LeadDates l
+INNER JOIN ClosingDates c
+    ON l.CustomerKey = c.CustomerKey
+WHERE c.ClosingDate >= l.LeadDate;
+
+
+/* Calculate conversion rate for each marketing campaign */
+WITH CampaignCustomers AS (
+    SELECT DISTINCT
+        CampaignKey,
+        CustomerKey
+    FROM dbo.FactMarketingActivity
+    WHERE CampaignKey IS NOT NULL
+        AND CustomerKey IS NOT NULL
+),
+ConvertedCustomers AS (
+    SELECT DISTINCT
+        btc.CustomerKey
+    FROM dbo.BridgeTransactionCustomer btc
+    INNER JOIN dbo.FactSales fs
+        ON btc.TransactionID = fs.TransactionID
+    WHERE btc.CustomerRole IN ('Primary Buyer', 'Co-buyer')
+        AND fs.TransactionStatus = 'Completed'
+)
+SELECT
+    mc.CampaignKey,
+    mc.CampaignName,
+    COUNT(DISTINCT cc.CustomerKey) AS TotalCustomers,
+    COUNT(DISTINCT cv.CustomerKey) AS ConvertedCustomers,
+    CAST(
+        COUNT(DISTINCT cv.CustomerKey) * 100.0 /
+        NULLIF(COUNT(DISTINCT cc.CustomerKey), 0)
+        AS DECIMAL(10,2)
+    ) AS ConversionRate
+FROM CampaignCustomers cc
+INNER JOIN dbo.DimMarketingCampaign mc
+    ON cc.CampaignKey = mc.CampaignKey
+LEFT JOIN ConvertedCustomers cv
+    ON cc.CustomerKey = cv.CustomerKey
+GROUP BY
+    mc.CampaignKey,
+    mc.CampaignName
+ORDER BY ConversionRate DESC;
+
+
+/* Find customers who purchased multiple properties in the last 5 years */
+SELECT
+    c.CustomerKey,
+    c.FirstName,
+    c.LastName,
+    COUNT(DISTINCT fs.PropertyKey) AS PropertiesPurchased,
+    COUNT(DISTINCT fs.TransactionID) AS TotalTransactions
+FROM dbo.BridgeTransactionCustomer btc
+INNER JOIN dbo.FactSales fs
+    ON btc.TransactionID = fs.TransactionID
+INNER JOIN dbo.DimCustomer c
+    ON btc.CustomerKey = c.CustomerKey
+INNER JOIN dbo.DimDate d
+    ON fs.DateKey = d.DateKey
+WHERE btc.CustomerRole IN ('Primary Buyer', 'Co-buyer')
+    AND fs.TransactionStatus = 'Completed'
+    AND d.FullDate >= DATEADD(YEAR, -5, CAST(GETDATE() AS DATE))
+GROUP BY
+    c.CustomerKey,
+    c.FirstName,
+    c.LastName
+HAVING COUNT(DISTINCT fs.PropertyKey) > 1
+ORDER BY PropertiesPurchased DESC;
+
+
+-- Q7: Calculate the percentage of property customers who obtained mortgage services
+WITH PropertyCustomers AS (
+    SELECT DISTINCT btc.CustomerKey
+    FROM dbo.BridgeTransactionCustomer btc
+    INNER JOIN dbo.FactSales fs
+        ON btc.TransactionID = fs.TransactionID
+    WHERE fs.TransactionStatus = 'Completed'
+),
+MortgageCustomers AS (
+    SELECT DISTINCT CustomerKey
+    FROM dbo.FactMortgage
+)
+SELECT
+    COUNT_BIG(*) AS TotalPropertyCustomers,
+    COUNT_BIG(mc.CustomerKey) AS MortgageCustomers,
+    CAST(
+        COUNT_BIG(mc.CustomerKey) * 100.0 /
+        NULLIF(COUNT_BIG(*), 0)
+        AS DECIMAL(10,2)
+    ) AS MortgageServicePercentage
+FROM PropertyCustomers pc
+LEFT JOIN MortgageCustomers mc
+    ON pc.CustomerKey = mc.CustomerKey;
+
+
+-- Q8: Find active listings older than 90 days
+SELECT
+    fl.ListingID,
+    dp.PropertyID,
+    dp.PropertyType,
+    dp.Address,
+    fl.ListingPrice,
+    fl.ListingStatus,
+    fl.CreatedDate,
+    DATEDIFF(DAY, fl.CreatedDate, GETDATE()) AS DaysOnMarket
+FROM dbo.FactListings fl
+INNER JOIN dbo.DimProperty dp
+    ON fl.PropertyKey = dp.PropertyKey
+WHERE fl.ListingStatus = 'Active'
+  AND fl.CreatedDate < DATEADD(DAY, -90, GETDATE())
+ORDER BY DaysOnMarket DESC;
+
+
+/* Q9. Historical office and company movement of agents */
+
+SELECT
+    a.AgentID,
+    CONCAT(a.FirstName, ' ', a.LastName) AS AgentName,
+    a.OfficeKey,
+    o.OfficeName,
+    c.CompanyName,
+    a.EffectiveStartDate,
+    a.EffectiveEndDate,
+    a.IsCurrent
+FROM dbo.DimAgent a
+LEFT JOIN dbo.DimOffice o
+    ON a.OfficeKey = o.OfficeKey
+LEFT JOIN dbo.DimCompany c
+    ON o.CompanyKey = c.CompanyKey
+ORDER BY a.AgentID, a.EffectiveStartDate;
+
+-- Q10: Monthly mortgage approval, rejection and funding rates
+SELECT
+    dd.Year,
+    dd.Month,
+    dd.MonthName,
+
+    COUNT_BIG(*) AS TotalApplications,
+
+    SUM(CASE
+        WHEN fm.ApplicationStatus = 'Approved' THEN 1
+        ELSE 0
+    END) AS ApprovedApplications,
+
+    SUM(CASE
+        WHEN fm.ApplicationStatus = 'Rejected' THEN 1
+        ELSE 0
+    END) AS RejectedApplications,
+
+    SUM(CASE
+        WHEN fm.ApplicationStatus = 'Funded' THEN 1
+        ELSE 0
+    END) AS FundedApplications,
+
+    CAST(
+        SUM(CASE WHEN fm.ApplicationStatus = 'Approved' THEN 1.0 ELSE 0 END)
+        * 100.0 / NULLIF(COUNT_BIG(*), 0)
+        AS DECIMAL(10,2)
+    ) AS ApprovalRate,
+
+    CAST(
+        SUM(CASE WHEN fm.ApplicationStatus = 'Rejected' THEN 1.0 ELSE 0 END)
+        * 100.0 / NULLIF(COUNT_BIG(*), 0)
+        AS DECIMAL(10,2)
+    ) AS RejectionRate,
+
+    CAST(
+        SUM(CASE WHEN fm.ApplicationStatus = 'Funded' THEN 1.0 ELSE 0 END)
+        * 100.0 / NULLIF(COUNT_BIG(*), 0)
+        AS DECIMAL(10,2)
+    ) AS FundingRate
+
+FROM dbo.FactMortgage fm
+INNER JOIN dbo.DimDate dd
+    ON fm.ApplicationDateKey = dd.DateKey
+
+GROUP BY
+    dd.Year,
+    dd.Month,
+    dd.MonthName
+
+ORDER BY
+    dd.Year,
+    dd.Month;
+
+-- Q11: Identify customers with duplicate email addresses
+SELECT
+    Email,
+    COUNT(*) AS TotalRecords,
+    COUNT(DISTINCT CustomerID) AS DifferentCustomerIDs
+FROM dbo.DimCustomer
+WHERE Email IS NOT NULL
+GROUP BY Email
+HAVING COUNT(DISTINCT CustomerID) > 1
+ORDER BY TotalRecords DESC;
+
+-- Q12: Calculate monthly sales growth for each office
+WITH MonthlySales AS (
+    SELECT
+        dof.OfficeKey,
+        dof.OfficeName,
+        dd.Year,
+        dd.Month,
+        SUM(CAST(fs.SalePrice AS DECIMAL(38,2))) AS MonthlyRevenue
+    FROM dbo.FactSales fs
+    INNER JOIN dbo.DimAgent da
+        ON fs.AgentKey = da.AgentKey
+    INNER JOIN dbo.DimOffice dof
+        ON da.OfficeKey = dof.OfficeKey
+    INNER JOIN dbo.DimDate dd
+        ON fs.DateKey = dd.DateKey
+    WHERE fs.TransactionStatus = 'Completed'
+    GROUP BY
+        dof.OfficeKey,
+        dof.OfficeName,
+        dd.Year,
+        dd.Month
+)
+SELECT
+    OfficeName,
+    Year,
+    Month,
+    MonthlyRevenue,
+    LAG(MonthlyRevenue) OVER (
+        PARTITION BY OfficeKey
+        ORDER BY Year, Month
+    ) AS PreviousMonthRevenue,
+    CAST(
+        (MonthlyRevenue - LAG(MonthlyRevenue) OVER (
+            PARTITION BY OfficeKey
+            ORDER BY Year, Month
+        )) * 100.0 /
+        NULLIF(LAG(MonthlyRevenue) OVER (
+            PARTITION BY OfficeKey
+            ORDER BY Year, Month
+        ), 0)
+        AS DECIMAL(10,2)
+    ) AS MoM_Growth_Percentage
+FROM MonthlySales
+ORDER BY OfficeName, Year, Month;
+
+
+
+-- Q13: Calculate running total of sales revenue by company
+WITH MonthlyRevenue AS (
+    SELECT
+        dc.CompanyKey,
+        dc.CompanyName,
+        dd.Year,
+        dd.Month,
+        SUM(CAST(fs.SalePrice AS DECIMAL(38,2))) AS MonthlyRevenue
+    FROM dbo.FactSales fs
+    INNER JOIN dbo.DimAgent da
+        ON fs.AgentKey = da.AgentKey
+    INNER JOIN dbo.DimOffice dof
+        ON da.OfficeKey = dof.OfficeKey
+    INNER JOIN dbo.DimCompany dc
+        ON dof.CompanyKey = dc.CompanyKey
+    INNER JOIN dbo.DimDate dd
+        ON fs.DateKey = dd.DateKey
+    WHERE fs.TransactionStatus = 'Completed'
+    GROUP BY
+        dc.CompanyKey,
+        dc.CompanyName,
+        dd.Year,
+        dd.Month
+)
+SELECT
+    CompanyName,
+    Year,
+    Month,
+    MonthlyRevenue,
+
+    SUM(MonthlyRevenue) OVER (
+        PARTITION BY CompanyKey
+        ORDER BY Year, Month
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS RunningTotalRevenue
+
+FROM MonthlyRevenue
+ORDER BY
+    CompanyName,
+    Year,
+    Month;
+
+    
+-- Q14: Find agents with no completed transactions in the last six months
+SELECT
+    da.AgentKey,
+    da.AgentID,
+    da.FirstName,
+    da.LastName,
+    da.AgentStatus,
+    dof.OfficeName,
+    dc.CompanyName
+FROM dbo.DimAgent da
+LEFT JOIN dbo.DimOffice dof
+    ON da.OfficeKey = dof.OfficeKey
+LEFT JOIN dbo.DimCompany dc
+    ON dof.CompanyKey = dc.CompanyKey
+WHERE da.IsCurrent = 1
+AND NOT EXISTS (
+    SELECT 1
+    FROM dbo.FactSales fs
+    WHERE fs.AgentKey = da.AgentKey
+      AND fs.TransactionStatus = 'Completed'
+      AND fs.CreatedDate >= DATEADD(MONTH, -6, CAST(GETDATE() AS DATE))
+)
+ORDER BY dc.CompanyName, da.FirstName;
+
+
+/* Q15. Complete customer journey from lead to closing */
+
+SELECT
+    c.CustomerKey,
+    c.CustomerID,
+    CONCAT(c.FirstName, ' ', c.LastName) AS CustomerName,
+    fcj.JourneyEventID,
+    fcj.EventDate,
+    fcj.JourneyStage,
+    fcj.EventType,
+    fcj.EventChannel,
+    fcj.EventDescription
+FROM dbo.FactCustomerJourney fcj
+JOIN dbo.DimCustomer c
+    ON fcj.CustomerKey = c.CustomerKey
+ORDER BY c.CustomerKey, fcj.EventDate;
