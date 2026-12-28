@@ -3,7 +3,8 @@
 An end-to-end Enterprise Data Warehouse project implemented using **Microsoft Fabric**, following a modern Medallion Architecture.
 
 ## Project Architecture
-<img width="1672" height="941" alt="image" src="https://github.com/user-attachments/assets/b1b14e14-0c47-4cbc-9413-e200367d14ce" />
+<img width="1672" height="941" alt="image" src="https://github.com/user-attachments/assets/19839b9e-4496-46ec-a549-93af164ae0a2" />
+
 
 
 **Source Data → Bronze Lakehouse → Silver Lakehouse → Gold Warehouse → Semantic Model → Power BI Dashboard**
